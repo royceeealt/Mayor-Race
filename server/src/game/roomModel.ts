@@ -14,13 +14,26 @@ import {
   ABILITY_LIMITS,
   ABILITY_PHASES,
   TIMERS_SECONDS,
+  type AccusationResultView,
   type Avatar,
   type ChatMessageView,
   type Phase,
+  type ReactionKind,
+  type RoundResultView,
+  type RumourShownView,
   type ServerPlayer,
   type ServerRound,
   type Settings,
 } from '@mayor-race/shared';
+import type { Rng } from './assign.js';
+import {
+  applyEndgameScoring,
+  applyRoundScoring,
+  computeAwards,
+  resolveMayorId,
+  tallyBallots,
+  type AwardEntry,
+} from './scoring.js';
 
 export class RoomError extends Error {
   constructor(public code: 'ROOM_FULL' | 'INVALID_OPTIONS') {
@@ -108,10 +121,36 @@ export class RoomModel {
   /** Server-owned deadline for the targeted candidate's rumour rebuttal. */
   rumourRebuttalEndsAt: number | null = null;
 
+  /** Public active rumour banner while its rebuttal window is open. */
+  activeRumour: RumourShownView | null = null;
+
+  /** Publicly exposed players caught by the Snitch. */
+  exposedPlayerIds = new Set<string>();
+
+  /** End-of-game awards computed when the mayor is announced. */
+  awards: AwardEntry[] = [];
+
+  /** Pause state when a candidate disconnects mid-game. */
+  paused = false;
+  pausedPlayerId?: string;
+  pauseEndsAt: number | null = null;
+
   private chatMessageSequence = 0;
+
+  /** Server-side reaction tracking: messageId -> kind -> Set<playerId>. */
+  private messageReactions = new Map<string, Record<ReactionKind, Set<string>>>();
 
   /** Unconfirmed ballot selections; server-only and never included in a view. */
   private pendingBallots = new Map<string, string>();
+
+  /** Seated players who volunteered to run when candidateMode is 'chosen'. */
+  volunteers = new Set<string>();
+
+  /** Candidates who voted/clicked to skip speaking time in the current round. */
+  speechSkips = new Set<string>();
+
+  /** Connected seated players who voted to skip the current DEBATE_CHAT phase. */
+  debateSkips = new Set<string>();
 
   private roundsTouched = false;
 
@@ -218,8 +257,18 @@ export class RoomModel {
     this.roundHistory = [];
     this.usedPromptIds = [];
     this.clearPendingBallots();
+    this.volunteers.clear();
+    this.speechSkips.clear();
+    this.debateSkips.clear();
+    this.exposedPlayerIds.clear();
+    this.awards = [];
+    this.paused = false;
+    this.pausedPlayerId = undefined;
+    this.pauseEndsAt = null;
     this.chatMessages = [];
+    this.messageReactions.clear();
     this.rumourRebuttalEndsAt = null;
+    this.activeRumour = null;
     this.chatMessageSequence = 0;
 
     this.speakerId = null;
@@ -233,8 +282,8 @@ export class RoomModel {
     this.mayorId = undefined;
   }
 
-  /** Starts the next round. */
-  startRound(): ServerRound {
+  /** Starts the next round (or a sudden-death tiebreak round). */
+  startRound(opts?: { tiebreak?: boolean }): ServerRound {
     if (!this.candidateIds) {
       throw new Error('Candidates have not been assigned');
     }
@@ -243,13 +292,16 @@ export class RoomModel {
       throw new Error('A round is already active');
     }
 
-    if (this.currentRoundIndex >= this.totalRounds) {
+    if (!opts?.tiebreak && this.currentRoundIndex >= this.totalRounds) {
       throw new Error('All rounds have been completed');
     }
 
     // Clear any unconfirmed selections from a previous ballot.
     this.clearPendingBallots();
+    this.speechSkips.clear();
+    this.debateSkips.clear();
     this.rumourRebuttalEndsAt = null;
+    this.activeRumour = null;
 
     // Reset per-round ability usage counters.
     for (const player of this.players.values()) {
@@ -370,6 +422,78 @@ export class RoomModel {
     this.speechPenaltySeconds = 0;
   }
 
+  /**
+   * Records a candidate's request to skip speaking time.
+   * Both candidates can skip during SPEECH_1, SPEECH_2, or TIEBREAK.
+   */
+  recordSpeechSkip(playerId: string): {
+    ok: boolean;
+    isActiveSpeaker: boolean;
+    allCandidatesSkipped: boolean;
+  } {
+    const player = this.players.get(playerId);
+    if (
+      (this.phase !== 'SPEECH_1' &&
+        this.phase !== 'SPEECH_2' &&
+        this.phase !== 'TIEBREAK') ||
+      !player ||
+      player.spectator ||
+      !player.connected ||
+      player.role !== 'candidate'
+    ) {
+      return { ok: false, isActiveSpeaker: false, allCandidatesSkipped: false };
+    }
+
+    this.speechSkips.add(playerId);
+    const isActiveSpeaker =
+      (this.phase === 'SPEECH_1' || this.phase === 'SPEECH_2') &&
+      this.speakerId === playerId;
+
+    return {
+      ok: true,
+      isActiveSpeaker,
+      allCandidatesSkipped: this.allCandidatesSkippedSpeech(),
+    };
+  }
+
+  allCandidatesSkippedSpeech(): boolean {
+    if (!this.candidateIds) return false;
+    const connected = this.candidateIds.filter(
+      (cid) => this.players.get(cid)?.connected,
+    );
+    return (
+      connected.length > 0 &&
+      connected.every((cid) => this.speechSkips.has(cid))
+    );
+  }
+
+  /**
+   * Records a seated player's vote to skip DEBATE_CHAT.
+   * Discussion only skips early once every connected seated player has voted skip.
+   */
+  recordDebateSkip(playerId: string): { ok: boolean; allSkipped: boolean } {
+    const player = this.players.get(playerId);
+    if (
+      this.phase !== 'DEBATE_CHAT' ||
+      !player ||
+      player.spectator ||
+      !player.connected
+    ) {
+      return { ok: false, allSkipped: false };
+    }
+
+    this.debateSkips.add(playerId);
+    return { ok: true, allSkipped: this.allDebateSkipped() };
+  }
+
+  allDebateSkipped(): boolean {
+    const eligible = this.seated.filter((p) => p.connected);
+    return (
+      eligible.length > 0 &&
+      eligible.every((p) => this.debateSkips.has(p.id))
+    );
+  }
+
   // --------------------------------
   // CHAT AND RUMOUR MANAGEMENT
   // --------------------------------
@@ -395,6 +519,11 @@ export class RoomModel {
     }
 
     const isDebateChat = this.phase === 'DEBATE_CHAT';
+    const isActiveSpeaker =
+      (this.phase === 'SPEECH_1' || this.phase === 'SPEECH_2') &&
+      this.speakerId === playerId;
+    const isTiebreakCandidate =
+      this.phase === 'TIEBREAK' && player.role === 'candidate';
     const isActiveRumourTarget =
       this.rumourRebuttalEndsAt !== null &&
       Date.now() < this.rumourRebuttalEndsAt &&
@@ -402,7 +531,12 @@ export class RoomModel {
         (rumour) => rumour.targetId === playerId,
       );
 
-    if (!isDebateChat && !isActiveRumourTarget) {
+    if (
+      !isDebateChat &&
+      !isActiveSpeaker &&
+      !isTiebreakCandidate &&
+      !isActiveRumourTarget
+    ) {
       return false;
     }
 
@@ -411,6 +545,7 @@ export class RoomModel {
       fromId: playerId,
       text: cleanText,
       kind: 'chat',
+      sideTag: this.currentRound?.sides[playerId],
       at: Date.now(),
     });
 
@@ -468,8 +603,13 @@ export class RoomModel {
     spreader.usesLeft -= 1;
     spreader.usesThisRound += 1;
 
-    this.rumourRebuttalEndsAt =
-      Date.now() + TIMERS_SECONDS.RUMOUR_REBUTTAL * 1000;
+    const rebuttalEndsAt = Date.now() + TIMERS_SECONDS.RUMOUR_REBUTTAL * 1000;
+    this.rumourRebuttalEndsAt = rebuttalEndsAt;
+    this.activeRumour = {
+      targetId,
+      text: cleanText,
+      rebuttalEndsAt,
+    };
 
     this.chatMessages.push({
       id: this.nextChatId(),
@@ -481,7 +621,8 @@ export class RoomModel {
     });
 
     if (this.chatMessages.length > 100) {
-      this.chatMessages.shift();
+      const removed = this.chatMessages.shift();
+      if (removed) this.messageReactions.delete(removed.id);
     }
 
     return true;
@@ -497,7 +638,142 @@ export class RoomModel {
     }
 
     this.rumourRebuttalEndsAt = null;
+    this.activeRumour = null;
     return true;
+  }
+
+  /** Records or toggles a reaction on a chat message. */
+  recordReaction(
+    playerId: string,
+    kind: ReactionKind,
+    messageId?: string,
+  ): boolean {
+    const player = this.players.get(playerId);
+    if (
+      !player ||
+      !player.connected ||
+      player.spectator ||
+      this.chatMessages.length === 0
+    ) {
+      return false;
+    }
+
+    const targetMsg = messageId
+      ? this.chatMessages.find((m) => m.id === messageId)
+      : this.chatMessages[this.chatMessages.length - 1];
+
+    if (!targetMsg) return false;
+
+    let map = this.messageReactions.get(targetMsg.id);
+    if (!map) {
+      map = {
+        tomato: new Set<string>(),
+        star: new Set<string>(),
+        question: new Set<string>(),
+      };
+      this.messageReactions.set(targetMsg.id, map);
+    }
+
+    const set = map[kind];
+    if (set.has(playerId)) {
+      set.delete(playerId);
+    } else {
+      set.add(playerId);
+    }
+
+    return true;
+  }
+
+  getReactionCounts(messageId: string): Partial<Record<ReactionKind, number>> | undefined {
+    const map = this.messageReactions.get(messageId);
+    if (!map) return undefined;
+    const out: Partial<Record<ReactionKind, number>> = {};
+    if (map.tomato.size > 0) out.tomato = map.tomato.size;
+    if (map.star.size > 0) out.star = map.star.size;
+    if (map.question.size > 0) out.question = map.question.size;
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  /**
+   * Snitch accusation: 1 per game during ABILITY_PHASES.
+   * If correct, target is exposed and loses their ability and points.
+   */
+  recordAccusation(
+    accuserId: string,
+    targetId: string,
+    claimed: 'biased' | 'rumour',
+  ): AccusationResultView | null {
+    const round = this.currentRound;
+    const accuser = this.players.get(accuserId);
+    const target = this.players.get(targetId);
+
+    if (
+      !round ||
+      !ABILITY_PHASES.includes(this.phase) ||
+      !accuser ||
+      !target ||
+      !accuser.connected ||
+      accuser.spectator ||
+      target.spectator ||
+      accuser.role !== 'snitch' ||
+      accuser.abilityLost ||
+      accuser.usesLeft <= 0 ||
+      accuser.usesThisRound >= ABILITY_LIMITS.snitch.perRound ||
+      accuserId === targetId ||
+      target.role === 'candidate' ||
+      round.accusation !== undefined
+    ) {
+      return null;
+    }
+
+    accuser.usesLeft -= 1;
+    accuser.usesThisRound += 1;
+
+    const correct = target.role === claimed && !target.abilityLost;
+    round.accusation = {
+      by: accuserId,
+      target: targetId,
+      claimed,
+      correct,
+    };
+
+    if (correct) {
+      target.abilityLost = true;
+      target.usesLeft = 0;
+      target.score = 0;
+      this.exposedPlayerIds.add(targetId);
+    }
+
+    return {
+      accuserId,
+      targetId,
+      claimed,
+      correct,
+      exposedRole: correct ? claimed : undefined,
+    };
+  }
+
+  // --------------------------------
+  // CONNECTION & PAUSE MANAGEMENT
+  // --------------------------------
+
+  setConnected(id: string, connected: boolean): void {
+    const p = this.players.get(id);
+    if (p) {
+      p.connected = connected;
+    }
+  }
+
+  pauseForCandidate(candidateId: string, now = Date.now()): void {
+    this.paused = true;
+    this.pausedPlayerId = candidateId;
+    this.pauseEndsAt = now + TIMERS_SECONDS.CANDIDATE_DISCONNECT_GRACE * 1000;
+  }
+
+  resumeFromPause(): void {
+    this.paused = false;
+    this.pausedPlayerId = undefined;
+    this.pauseEndsAt = null;
   }
 
   // --------------------------------
@@ -519,10 +795,23 @@ export class RoomModel {
     );
   }
 
+  /**
+   * Checks Biased Guy forced-ballot rule:
+   * an unexposed Biased Guy must always vote for their secret favourite.
+   */
+  isBallotChoiceAllowed(voterId: string, candidateId: string): boolean {
+    const voter = this.players.get(voterId);
+    if (!voter || !this.candidateIds?.includes(candidateId)) return false;
+    if (voter.role === 'biased' && !voter.abilityLost && voter.favourite) {
+      return candidateId === voter.favourite;
+    }
+    return true;
+  }
+
   /** Stores a private, unconfirmed candidate selection for this voter. */
   setPendingBallot(voterId: string, candidateId: string): boolean {
     if (!this.isEligibleBallotVoter(voterId)) return false;
-    if (!this.candidateIds?.includes(candidateId)) return false;
+    if (!this.isBallotChoiceAllowed(voterId, candidateId)) return false;
 
     const round = this.currentRound!;
     if (round.ballots[voterId] !== undefined) return false;
@@ -543,10 +832,23 @@ export class RoomModel {
     this.pendingBallots.clear();
   }
 
+  /** Records a ballot directly from a two-candidate choice UI. */
+  castDirectBallot(voterId: string, candidateId: string): boolean {
+    if (!this.isEligibleBallotVoter(voterId)) return false;
+    if (!this.isBallotChoiceAllowed(voterId, candidateId)) return false;
+
+    const round = this.currentRound!;
+    if (round.ballots[voterId] !== undefined) return false;
+
+    this.pendingBallots.delete(voterId);
+    round.ballots[voterId] = candidateId;
+    return true;
+  }
+
   /** Records a ballot only when it matches the voter's pending selection. */
   recordBallot(voterId: string, candidateId: string): boolean {
     if (!this.isEligibleBallotVoter(voterId)) return false;
-    if (!this.candidateIds?.includes(candidateId)) return false;
+    if (!this.isBallotChoiceAllowed(voterId, candidateId)) return false;
 
     const round = this.currentRound!;
     if (round.ballots[voterId] !== undefined) return false;
@@ -558,8 +860,102 @@ export class RoomModel {
   }
 
   // --------------------------------
-  // ROUND COMPLETION
+  // ROUND COMPLETION & SCORING
   // --------------------------------
+
+  /**
+   * Tallies ballots for the active round, updates roundWins, and awards round-level points.
+   * Idempotent if the current round was already finalized.
+   */
+  finalizeCurrentRound(): {
+    result: RoundResultView;
+    isElectionTied: boolean;
+  } | null {
+    if (!this.currentRound || !this.candidateIds) {
+      return null;
+    }
+
+    const [candA, candB] = this.candidateIds;
+
+    if (!this.currentRound.result) {
+      const eligibleVoterIds = [...this.players.values()]
+        .filter((p) => !p.spectator && p.role !== 'candidate')
+        .map((p) => p.id);
+
+      const result = tallyBallots(
+        this.candidateIds,
+        this.currentRound.ballots,
+        eligibleVoterIds,
+      );
+
+      this.currentRound.result = result;
+      this.currentRound.winnerId = result.winnerId;
+
+      if (result.winnerId !== 'tie') {
+        this.roundWins[result.winnerId] =
+          (this.roundWins[result.winnerId] ?? 0) + 1;
+      }
+
+      applyRoundScoring(
+        this.players,
+        this.currentRound,
+        this.settings.casualMode,
+      );
+    }
+
+    const winsA = this.roundWins[candA] ?? 0;
+    const winsB = this.roundWins[candB] ?? 0;
+
+    return {
+      result: this.currentRound.result,
+      isElectionTied: winsA === winsB,
+    };
+  }
+
+  /**
+   * Archives any active round, resolves the final mayor, and applies endgame scoring.
+   * Idempotent once mayorId has been resolved.
+   */
+  finalizeElection(rng: Rng = Math.random): {
+    mayorId: string;
+    roundWins: Record<string, number>;
+  } | null {
+    if (this.currentRound) {
+      this.resetRound();
+    }
+
+    if (!this.candidateIds) {
+      return null;
+    }
+
+    if (!this.mayorId) {
+      this.mayorId = resolveMayorId(
+        this.candidateIds,
+        this.roundWins,
+        this.roundHistory,
+        rng,
+      );
+
+      applyEndgameScoring(
+        this.players,
+        this.roundHistory,
+        this.mayorId,
+        this.settings.casualMode,
+      );
+
+      this.awards = computeAwards(
+        this.players,
+        this.roundHistory,
+        this.chatMessages,
+        this.mayorId,
+      );
+    }
+
+    return {
+      mayorId: this.mayorId,
+      roundWins: { ...this.roundWins },
+    };
+  }
 
   /**
    * Saves the completed round and advances the round index.
@@ -633,6 +1029,8 @@ export class RoomModel {
     }
 
     this.clearPendingBallot(id);
+    this.volunteers.delete(id);
+    this.debateSkips.delete(id);
 
     let removed = false;
 
@@ -724,9 +1122,32 @@ export class RoomModel {
     }
 
     this.clearPendingBallot(targetId);
+    this.volunteers.delete(targetId);
     this.players.delete(targetId);
 
     return targetId;
+  }
+
+  setVolunteer(id: string, volunteer: boolean): boolean {
+    const p = this.players.get(id);
+
+    if (
+      !p ||
+      !this.inLobby ||
+      p.spectator ||
+      !p.connected ||
+      this.settings.candidateMode !== 'chosen'
+    ) {
+      return false;
+    }
+
+    if (volunteer) {
+      this.volunteers.add(id);
+    } else {
+      this.volunteers.delete(id);
+    }
+
+    return true;
   }
 
   // --------------------------------
@@ -757,6 +1178,10 @@ export class RoomModel {
 
     if (patch.rounds !== undefined) {
       this.roundsTouched = true;
+    }
+
+    if (next.candidateMode !== 'chosen') {
+      this.volunteers.clear();
     }
 
     this.settings = next;
@@ -808,8 +1233,18 @@ export class RoomModel {
     this.roundWins = {};
     this.usedPromptIds = [];
     this.clearPendingBallots();
+    this.volunteers.clear();
+    this.speechSkips.clear();
+    this.debateSkips.clear();
+    this.exposedPlayerIds.clear();
+    this.awards = [];
+    this.paused = false;
+    this.pausedPlayerId = undefined;
+    this.pauseEndsAt = null;
     this.chatMessages = [];
+    this.messageReactions.clear();
     this.rumourRebuttalEndsAt = null;
+    this.activeRumour = null;
     this.chatMessageSequence = 0;
 
     // Reset speech state.

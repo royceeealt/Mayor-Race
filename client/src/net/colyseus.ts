@@ -1,5 +1,16 @@
 import { Client, type Room } from '@colyseus/sdk';
-import { ROOM_NAME, type IntentName, type IntentPayload, type NoticeView, type RoomView, type TimerTickView } from '@mayor-race/shared';
+import {
+  ROOM_NAME,
+  type AccusationResultView,
+  type BallotMatchView,
+  type BallotStatusView,
+  type IntentName,
+  type IntentPayload,
+  type NoticeView,
+  type RoomView,
+  type RumourShownView,
+  type TimerTickView,
+} from '@mayor-race/shared';
 import { SessionError, type CreateSettings, type GameSession, type Profile } from './types';
 
 const SERVER_URL: string = import.meta.env.VITE_SERVER_URL ?? `ws://${location.hostname}:2567`;
@@ -18,6 +29,10 @@ class ColyseusSession implements GameSession {
   private stateCbs: ((v: RoomView) => void)[] = [];
   private noticeCbs: ((n: NoticeView) => void)[] = [];
   private tickCbs: ((t: TimerTickView) => void)[] = [];
+  private ballotMatchCbs: ((m: BallotMatchView) => void)[] = [];
+  private ballotStatusCbs: ((s: BallotStatusView) => void)[] = [];
+  private accusationCbs: ((a: AccusationResultView) => void)[] = [];
+  private rumourCbs: ((r: RumourShownView) => void)[] = [];
   private closeCbs: ((r: 'left' | 'kicked' | 'lost') => void)[] = [];
   private kicked = false;
   private leftOnPurpose = false;
@@ -29,6 +44,10 @@ class ColyseusSession implements GameSession {
       this.noticeCbs.forEach((f) => f(n));
     });
     room.onMessage('timer_tick', (t: TimerTickView) => this.tickCbs.forEach((f) => f(t)));
+    room.onMessage('ballot_match', (m: BallotMatchView) => this.ballotMatchCbs.forEach((f) => f(m)));
+    room.onMessage('ballot_status', (s: BallotStatusView) => this.ballotStatusCbs.forEach((f) => f(s)));
+    room.onMessage('accusation_result', (a: AccusationResultView) => this.accusationCbs.forEach((f) => f(a)));
+    room.onMessage('rumour_shown', (r: RumourShownView) => this.rumourCbs.forEach((f) => f(r)));
     room.onLeave(() => {
       const reason = this.leftOnPurpose ? 'left' : this.kicked ? 'kicked' : 'lost';
       this.closeCbs.forEach((f) => f(reason));
@@ -41,6 +60,10 @@ class ColyseusSession implements GameSession {
   onState(cb: (v: RoomView) => void) { this.stateCbs.push(cb); }
   onNotice(cb: (n: NoticeView) => void) { this.noticeCbs.push(cb); }
   onTick(cb: (t: TimerTickView) => void) { this.tickCbs.push(cb); }
+  onBallotMatch(cb: (m: BallotMatchView) => void) { this.ballotMatchCbs.push(cb); }
+  onBallotStatus(cb: (s: BallotStatusView) => void) { this.ballotStatusCbs.push(cb); }
+  onAccusation(cb: (a: AccusationResultView) => void) { this.accusationCbs.push(cb); }
+  onRumour(cb: (r: RumourShownView) => void) { this.rumourCbs.push(cb); }
   onClose(cb: (r: 'left' | 'kicked' | 'lost') => void) { this.closeCbs.push(cb); }
 }
 

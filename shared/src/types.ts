@@ -57,6 +57,7 @@ export interface ServerRound {
   rumours: { targetId: string; byId: string; cardId: string }[];
   accusation?: { by: string; target: string; claimed: SpecialRoleKey; correct?: boolean };
   winnerId?: string; // candidate id, or 'tie'
+  result?: RoundResultView;
 }
 
 // ---------------------------------------------------------------------------
@@ -73,6 +74,7 @@ export interface PublicPlayerView {
   ready: boolean;
   isCandidate: boolean; // candidates are public
   candidateSlot?: CandidateSlot;
+  volunteered?: boolean;
   spectator: boolean;
 }
 
@@ -84,6 +86,10 @@ export interface SelfView {
   favourite?: string; // Biased Guy only
   hasVotedPrompt: boolean;
   hasCastBallot: boolean;
+  hasSkippedSpeech?: boolean;
+  hasVotedSkipDebate?: boolean;
+  abilityLost?: boolean;
+  usedThisRound?: boolean;
 }
 
 export interface PromptOptionView {
@@ -106,6 +112,12 @@ export interface RoundView {
   // Speech information
   speakerId?: string;
   speechPenaltySeconds?: number;
+  speechSkipCount?: number;
+  speechSkipTotal?: number;
+
+  // Debate skip voting
+  debateSkipCount?: number;
+  debateSkipTotal?: number;
 
   roundWins: Record<string, number>;
   ballotsCast: number;
@@ -120,6 +132,8 @@ export interface RoundResultView {
   loserPuckHeight: number; // loser_votes / winner_votes, 0..1
 }
 
+export type ReactionKind = 'tomato' | 'star' | 'question';
+
 export interface ChatMessageView {
   id: string;
   fromId: string; // Empty for anonymous rumour messages
@@ -127,6 +141,7 @@ export interface ChatMessageView {
   kind?: 'chat' | 'rumour';
   targetId?: string; // Public target of an anonymous rumour
   sideTag?: Side;
+  reactions?: Partial<Record<ReactionKind, number>>;
   at: number;
 }
 
@@ -147,13 +162,33 @@ export interface RoomView {
   round?: RoundView;
   chat: ChatMessageView[];
   mayorId?: string;
+  roundWins?: Record<string, number>;
+  totalVotes?: Record<string, number>;
   /** Server epoch ms when the current phase ends. Clients render a countdown from this. */
   phaseEndsAt: number | null;
   serverNow: number; // lets clients correct clock skew
   paused: boolean; // candidate disconnect pause, etc.
+  pausedPlayerId?: string;
+  pauseEndsAt?: number | null;
+  exposedPlayerIds?: string[];
+  activeRumour?: RumourShownView | null;
   reveal?: SecretRevealView;
   rumourRebuttalEndsAt: number | null;
 
+}
+
+export interface RumourShownView {
+  targetId: string;
+  text: string;
+  rebuttalEndsAt: number;
+}
+
+export interface AccusationResultView {
+  accuserId: string;
+  targetId: string;
+  claimed: SpecialRoleKey;
+  correct: boolean;
+  exposedRole?: SpecialRoleKey;
 }
 
 /** Payload of the `notice` server event (drives the "player left" / "host transfer" overlays). */
@@ -169,4 +204,12 @@ export interface TimerTickView {
   endsAt: number;
   serverNow: number;
   rumourRebuttalEndsAt?: number | null;
+}
+
+export type BallotMatchView =
+  | { status: 'matched'; candidateId: string; candidateName: string }
+  | { status: 'ambiguous' | 'not_found' };
+
+export interface BallotStatusView {
+  status: 'already_voted' | 'invalid_confirmation' | 'rejected' | 'recorded' | 'biased_forced';
 }

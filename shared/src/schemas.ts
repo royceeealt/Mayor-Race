@@ -45,10 +45,12 @@ export const intentSchemas = {
 
   // Round
   vote_prompt: z.object({ promptId: z.string() }),
-  finish_speech: z.object({}), // candidate ends their own speech early
+  finish_speech: z.object({}), // candidate skips/ends speaking time
+  skip_debate: z.object({}), // unanimous vote to skip discussion time
   boo: z.object({}), // target is always the current speaker
   spread_rumour: z.object({ targetId: z.string() }), // server picks the card; change if the spreader should choose
   accuse: z.object({ targetId: z.string(), claimed: z.enum(['biased', 'rumour']) }),
+  choose_ballot: z.object({ candidateId: z.string() }), // direct choice between the two candidates
   cast_ballot: z.object({ name: z.string().trim().min(1).max(24) }), // free text, server fuzzy-matches
   confirm_ballot: z.object({ candidateId: z.string() }), // "Is that Priya?" yes (open question 9.2 default)
 } as const;

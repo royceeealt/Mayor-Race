@@ -142,6 +142,34 @@ export const defaultRounds = (playerCount: number) => (playerCount >= 9 ? 5 : 3)
 
 export const PROMPT_OPTIONS_PER_VOTE = 3;
 
+/** Scoring points (section 2.4 / 5). Ignored when settings.casualMode is true. */
+export const SCORE_POINTS = {
+  CANDIDATE_ROUND_WIN: 100,
+  MAYOR_WIN: 200,
+  TOWNSPERSON_VOTE_WINNER: 50,
+  BIASED_FAVOURITE_WINS: 250,
+  RUMOUR_TARGET_LOSES: 150,
+  BOOING_TARGET_LOSES: 100,
+  SNITCH_CORRECT: 200,
+  SNITCH_WRONG_PENALTY: 100,
+} as const;
+
+/** 12 award titles for the end-of-game Awards ceremony (Build Plan week 3). */
+export const AWARD_TITLES = [
+  'Mayor of the People',
+  'Landslide Legend',
+  'Photo Finish',
+  'Tomato Magnet',
+  'Chief Heckler',
+  'Town Gossip',
+  'Eagle-Eyed Snitch',
+  'Wrong Number',
+  'Master of Disguise',
+  'Bandwagon Champion',
+  'Town Chatterbox',
+  'Plot Twist',
+] as const;
+
 /** Defaults for a new room. Host changes them in the Create screen / lobby. */
 export const DEFAULT_SETTINGS = {
   rounds: 3,

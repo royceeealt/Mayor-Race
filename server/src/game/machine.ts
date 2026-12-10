@@ -18,15 +18,24 @@ export interface MachineContext {
   speechSeconds: number;
   speechPenaltySeconds: number;
   tieBreak: boolean;
+  tied: boolean;
+  pausedFrom: Phase | null;
+  pausedRemainingMs: number | null;
 }
 
 export type MachineEvent =
   | { type: 'START'; totalRounds: number; speechSeconds: number }
   | { type: 'SKIP' }
   | { type: 'TIE' }
+  | { type: 'SET_TIE'; tied: boolean }
   | { type: 'REMATCH' }
   | { type: 'ABORT' }
+  | { type: 'PAUSE' }
+  | { type: 'RESUME' }
   | { type: 'PROMPT_VOTING_COMPLETE' }
+  | { type: 'DEBATE_COMPLETE' }
+  | { type: 'TIEBREAK_COMPLETE' }
+  | { type: 'BALLOT_COMPLETE' }
   | { type: 'FINISH_SPEECH' }
   | { type: 'BOO'; seconds: number };
 
@@ -45,6 +54,9 @@ const delays = Object.fromEntries(
   PHASES.map((p) => [
     `${p}_TIMER`,
     ({ context }: { context: MachineContext }) => {
+      if (context.pausedFrom === p && context.pausedRemainingMs !== null) {
+        return context.pausedRemainingMs;
+      }
       const baseSeconds = phaseSeconds(p, context.speechSeconds) ?? 0;
       const penalty = p === 'SPEECH_1' || p === 'SPEECH_2'
         ? context.speechPenaltySeconds
@@ -85,6 +97,11 @@ function buildStates() {
     if (phase !== 'LOBBY') {
       state.entry = assign({
         phaseEndsAt: ({ context }: { context: MachineContext }) => {
+          if (context.pausedFrom === phase && context.pausedRemainingMs !== null) {
+            return context.pausedRemainingMs === 0
+              ? null
+              : Date.now() + context.pausedRemainingMs;
+          }
           const s = phaseSeconds(phase, context.speechSeconds);
           const penalty = isSpeech ? context.speechPenaltySeconds : 0;
           const remaining = s === null ? null : Math.max(0, s - penalty);
@@ -93,6 +110,11 @@ function buildStates() {
             ? null
             : Date.now() + remaining * 1000;
         },
+        ...(phase === 'ROUND_START' ? { tied: false } : {}),
+      });
+      state.exit = assign({
+        pausedFrom: null,
+        pausedRemainingMs: null,
       });
     }
 
@@ -100,7 +122,11 @@ function buildStates() {
       state.entry = assign({
         phaseEndsAt: null,
         round: 0,
+        speechPenaltySeconds: 0,
         tieBreak: false,
+        tied: false,
+        pausedFrom: null,
+        pausedRemainingMs: null,
       });
 
       state.on = {
@@ -132,6 +158,13 @@ function buildStates() {
           }),
         },
         {
+          guard: 'shouldTiebreak',
+          target: 'TIEBREAK',
+          actions: assign({
+            tieBreak: true,
+          }),
+        },
+        {
           target: 'MAYOR_ANNOUNCED',
         },
       ];
@@ -142,6 +175,11 @@ function buildStates() {
 
       state.on = {
         SKIP: branches,
+        SET_TIE: {
+          actions: assign({
+            tied: ({ event }) => (event as any).tied,
+          }),
+        },
         TIE: {
           guard: 'canTiebreak',
           target: 'TIEBREAK',
@@ -202,10 +240,70 @@ function buildStates() {
           },
         };
       }
+
+      // Discussion can finish early if everyone votes to skip.
+      if (phase === 'DEBATE_CHAT') {
+        state.on = {
+          ...(state.on ?? {}),
+          DEBATE_COMPLETE: {
+            target: 'BALLOT',
+          },
+        };
+      }
+
+      // Tiebreak speech can finish early if both candidates skip.
+      if (phase === 'TIEBREAK') {
+        state.on = {
+          ...(state.on ?? {}),
+          TIEBREAK_COMPLETE: {
+            target: 'BALLOT',
+          },
+        };
+      }
+
+      // Ballot can finish before its timer expires once all eligible voters confirm.
+      if (phase === 'BALLOT') {
+        state.on = {
+          ...(state.on ?? {}),
+          BALLOT_COMPLETE: {
+            target: 'ROUND_RESULT',
+          },
+        };
+      }
+    }
+
+    if (phase !== 'LOBBY' && phase !== 'ASSIGN_ROLES' && phase !== 'NEXT_ELECTION') {
+      state.on = {
+        ...(state.on ?? {}),
+        PAUSE: {
+          target: 'PAUSED',
+          actions: assign({
+            pausedFrom: () => phase,
+            pausedRemainingMs: ({ context }: { context: MachineContext }) =>
+              context.phaseEndsAt === null
+                ? null
+                : Math.max(0, context.phaseEndsAt - Date.now()),
+          }),
+        },
+      };
     }
 
     states[phase] = state;
   }
+
+  states.PAUSED = {
+    entry: assign({
+      phaseEndsAt: null,
+    }),
+    on: {
+      RESUME: PHASES.filter(
+        (p) => p !== 'LOBBY' && p !== 'ASSIGN_ROLES' && p !== 'NEXT_ELECTION',
+      ).map((p) => ({
+        guard: ({ context }: { context: MachineContext }) => context.pausedFrom === p,
+        target: p,
+      })),
+    },
+  };
 
   return states;
 }
@@ -227,6 +325,11 @@ export const phaseMachine = setup({
     canTiebreak: ({ context }) =>
       !context.tieBreak &&
       context.round + 1 >= context.totalRounds,
+
+    shouldTiebreak: ({ context }) =>
+      !context.tieBreak &&
+      context.tied &&
+      context.round + 1 >= context.totalRounds,
   },
 }).createMachine({
   id: 'mayorRace',
@@ -239,6 +342,9 @@ export const phaseMachine = setup({
     speechSeconds: 45,
     speechPenaltySeconds: 0,
     tieBreak: false,
+    tied: false,
+    pausedFrom: null,
+    pausedRemainingMs: null,
   },
 
   on: {

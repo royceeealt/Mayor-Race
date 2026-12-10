@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AVATARS, type Avatar, type NoticeView, type RoomView, type TimerTickView } from '@mayor-race/shared';
+import {
+  AVATARS,
+  PHASES,
+  type AccusationResultView,
+  type Avatar,
+  type BallotMatchView,
+  type BallotStatusView,
+  type NoticeView,
+  type Phase,
+  type RoomView,
+  type RumourShownView,
+  type TimerTickView,
+} from '@mayor-race/shared';
 import { createRoom, joinRoom } from './net/colyseus';
 import { mockSession } from './net/mock';
 import { SessionError, type CreateSettings, type GameSession } from './net/types';
@@ -14,6 +26,8 @@ type Screen = 'home' | 'howto' | 'joincreate' | 'lobby';
 
 const params = new URLSearchParams(location.search);
 const MOCK = params.has('mock') || import.meta.env.VITE_MOCK === '1';
+const rawMockPhase = params.get('phase')?.toUpperCase() as Phase | undefined;
+const mockPhase = rawMockPhase && PHASES.includes(rawMockPhase) ? rawMockPhase : undefined;
 const codeFromLink = (params.get('code') ?? '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
 
 const ERROR_TEXT: Record<string, string> = {
@@ -43,6 +57,8 @@ export default function App() {
   const [error, setError] = useState('');
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const [dropped, setDropped] = useState<null | 'kicked' | 'lost'>(null);
+  const [ballotMatch, setBallotMatch] = useState<BallotMatchView | null>(null);
+  const [ballotStatus, setBallotStatus] = useState<BallotStatusView | null>(null);
   const viewRef = useRef<RoomView | null>(null);
 
   useEffect(() => { store.set('mr:name', name); }, [name]);
@@ -64,6 +80,20 @@ export default function App() {
       setScreen('lobby');
     });
     s.onTick((t: TimerTickView) => setSkew(t.serverNow - Date.now()));
+    s.onBallotMatch((m: BallotMatchView) => setBallotMatch(m));
+    s.onBallotStatus((st: BallotStatusView) => setBallotStatus(st));
+    s.onAccusation((a: AccusationResultView) => {
+      const targetName = viewRef.current?.players.find((p) => p.id === a.targetId)?.name ?? 'Someone';
+      if (a.correct) {
+        say(`${targetName} was exposed as the ${a.exposedRole === 'biased' ? 'Biased Guy' : 'Rumour Spreader'}!`);
+      } else {
+        say(`Wrong accusation on ${targetName}! Snitch lost points.`);
+      }
+    });
+    s.onRumour((r: RumourShownView) => {
+      const targetName = viewRef.current?.players.find((p) => p.id === r.targetId)?.name ?? 'a candidate';
+      say(`Anonymous rumour dropped about ${targetName}!`);
+    });
     s.onNotice((n: NoticeView) => {
       const nameOf = (id?: string) => viewRef.current?.players.find((p) => p.id === id)?.name ?? n.name ?? 'Someone';
       if (n.kind === 'player_left') say(`${n.name ?? 'A player'} left`);
@@ -72,10 +102,22 @@ export default function App() {
     });
     s.onClose((reason) => {
       setSession(null); setView(null); viewRef.current = null;
+      setBallotMatch(null); setBallotStatus(null);
       if (reason === 'left') setScreen('home');
       else setDropped(reason);
     });
   }, [say]);
+
+  const clearBallotMatch = useCallback(() => {
+    setBallotMatch(null);
+    setBallotStatus(null);
+  }, []);
+
+  useEffect(() => {
+    if (MOCK && mockPhase && !session) {
+      attach(mockSession({ name: name.trim() || 'Guest', avatar }, undefined, 'ABCD', mockPhase));
+    }
+  }, [attach, session, name, avatar]);
 
   const profile = () => ({ name: name.trim() || 'Guest', avatar });
 
@@ -97,8 +139,6 @@ export default function App() {
     } finally { setBusy(false); }
   };
 
-  const me = view?.players.find((p) => p.id === view.you.playerId);
-
   return (
     <div className="app">
       {screen === 'home' && (
@@ -110,9 +150,20 @@ export default function App() {
       )}
       {screen === 'lobby' && view && session && (
         view.phase === 'LOBBY' ? (
-          <Lobby view={view} onStart={() => session.send('start_game', {})} />
+          <Lobby
+            view={view}
+            onStart={() => session.send('start_game', {})}
+            onVolunteer={(v) => session.send('volunteer', { volunteer: v })}
+          />
         ) : (
-          <Playing view={view} skew={skew} canSkip={!!me?.isHost} onSkip={() => session.send('skip_phase', {})} />
+          <Playing
+            view={view}
+            skew={skew}
+            session={session}
+            ballotMatch={ballotMatch}
+            ballotStatus={ballotStatus}
+            onClearBallotMatch={clearBallotMatch}
+          />
         )
       )}
 

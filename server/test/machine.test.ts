@@ -179,4 +179,98 @@ describe('phase machine', () => {
 
     expect(phase(a)).toBe('LOBBY');
   });
+
+  it('finishes BALLOT early on BALLOT_COMPLETE and routes tied final round via SET_TIE', () => {
+    const a = createPhaseActor();
+    a.start();
+
+    a.send({
+      type: 'START',
+      totalRounds: 1,
+      speechSeconds: 30,
+    });
+
+    advanceTo(a, 'BALLOT');
+    a.send({ type: 'BALLOT_COMPLETE' });
+    expect(phase(a)).toBe('ROUND_RESULT');
+
+    // Mark the final round as tied; stays in ROUND_RESULT until timer expires.
+    a.send({ type: 'SET_TIE', tied: true });
+    expect(phase(a)).toBe('ROUND_RESULT');
+
+    vi.advanceTimersByTime(10_000);
+    expect(phase(a)).toBe('TIEBREAK');
+
+    vi.advanceTimersByTime(30_000);
+    expect(phase(a)).toBe('BALLOT');
+
+    a.send({ type: 'BALLOT_COMPLETE' });
+    expect(phase(a)).toBe('ROUND_RESULT');
+
+    vi.advanceTimersByTime(10_000);
+    expect(phase(a)).toBe('MAYOR_ANNOUNCED');
+  });
+
+  it('skips TIEBREAK when final round SET_TIE is false', () => {
+    const a = createPhaseActor();
+    a.start();
+
+    a.send({
+      type: 'START',
+      totalRounds: 1,
+      speechSeconds: 30,
+    });
+
+    advanceTo(a, 'ROUND_RESULT');
+    a.send({ type: 'SET_TIE', tied: false });
+    vi.advanceTimersByTime(10_000);
+    expect(phase(a)).toBe('MAYOR_ANNOUNCED');
+  });
+
+  it('finishes DEBATE_CHAT on DEBATE_COMPLETE and TIEBREAK on TIEBREAK_COMPLETE', () => {
+    const a = createPhaseActor();
+    a.start();
+    a.send({ type: 'START', totalRounds: 1, speechSeconds: 30 });
+
+    advanceTo(a, 'DEBATE_CHAT');
+    a.send({ type: 'DEBATE_COMPLETE' });
+    expect(phase(a)).toBe('BALLOT');
+
+    a.send({ type: 'BALLOT_COMPLETE' });
+    expect(phase(a)).toBe('ROUND_RESULT');
+
+    a.send({ type: 'TIE' });
+    expect(phase(a)).toBe('TIEBREAK');
+
+    a.send({ type: 'TIEBREAK_COMPLETE' });
+    expect(phase(a)).toBe('BALLOT');
+  });
+
+  it('freezes and resumes remaining phase time on PAUSE and RESUME', () => {
+    const a = createPhaseActor();
+    a.start();
+    a.send({ type: 'START', totalRounds: 1, speechSeconds: 30 });
+
+    advanceTo(a, 'SPEECH_1');
+    // 30s speech; advance 12s, leaving 18s.
+    vi.advanceTimersByTime(12_000);
+    expect(phase(a)).toBe('SPEECH_1');
+
+    a.send({ type: 'PAUSE' });
+    expect(a.getSnapshot().value).toBe('PAUSED');
+    expect(a.getSnapshot().context.phaseEndsAt).toBeNull();
+
+    // Waiting 60s while paused does not advance the speech timer.
+    vi.advanceTimersByTime(60_000);
+    expect(a.getSnapshot().value).toBe('PAUSED');
+
+    a.send({ type: 'RESUME' });
+    expect(phase(a)).toBe('SPEECH_1');
+
+    // 17.999s later still in SPEECH_1; 1ms later advances to SPEECH_2.
+    vi.advanceTimersByTime(17_999);
+    expect(phase(a)).toBe('SPEECH_1');
+    vi.advanceTimersByTime(1);
+    expect(phase(a)).toBe('SPEECH_2');
+  });
 });

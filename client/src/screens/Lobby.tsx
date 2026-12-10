@@ -5,6 +5,7 @@ import { Character, Chalkboard, Pill, PillButton, Scene } from '../components/ui
 interface Props {
   view: RoomView;
   onStart: () => void;
+  onVolunteer: (volunteer: boolean) => void;
 }
 
 /** Where each player stands on the meadow, as [x%, feet y%] of the screen. First five are the spots in design/lobby.png. */
@@ -17,12 +18,14 @@ function slotsFor(n: number): [number, number][] {
   return counts.flatMap((c, r) => Array.from({ length: c }, (_, j) => [((j + 0.5) / c) * 100 * 0.9 + 5 + (r === 1 ? 0 : 0), ys[r]] as [number, number]));
 }
 
-export function Lobby({ view, onStart }: Props) {
+export function Lobby({ view, onStart, onVolunteer }: Props) {
   const [copied, setCopied] = useState(false);
   const seated = view.players.filter((p) => !p.spectator);
   const me = view.players.find((p) => p.id === view.you.playerId);
   const isHost = !!me?.isHost;
   const canStart = isHost && seated.length >= MIN_PLAYERS;
+  const chosenMode = view.settings.candidateMode === 'chosen';
+  const volunteered = !!me?.volunteered;
   const slots = useMemo(() => slotsFor(seated.length), [seated.length]);
   const h = seated.length <= 5 ? 15 : seated.length <= 8 ? 12.5 : 10.5; // dvh at the front row
   const perspective = (y: number) => Math.min(1, Math.max(0.86, 0.86 + (y - 84) * 0.016)); // farther back = smaller
@@ -45,7 +48,9 @@ export function Lobby({ view, onStart }: Props) {
       <Chalkboard contentStyle={{ inset: '24% 3% 14% 3%' }}>
         <div className={`lobby-chips${seated.length > 8 ? ' lobby-chips--dense' : ''}`} style={{ padding: seated.length <= 6 ? '0 17%' : '0 3%' }}>
           {seated.map((p) => (
-            <Pill key={p.id} host={p.isHost}>{p.name}</Pill>
+            <Pill key={p.id} host={p.isHost} selected={chosenMode && !!p.volunteered}>
+              {p.name}{chosenMode && p.volunteered ? ' ★' : ''}
+            </Pill>
           ))}
         </div>
       </Chalkboard>
@@ -60,7 +65,18 @@ export function Lobby({ view, onStart }: Props) {
             <PillButton onClick={onStart} disabled={!canStart} style={{ minHeight: 44, fontSize: 16, minWidth: 110, padding: '0 24px' }}>Start</PillButton>
           </div>
         ) : null}
-        <div className="lobby-wait" aria-live="polite" style={isHost ? { top: 'calc(var(--horizon) + 15%)', display: canStart ? 'none' : 'block' } : undefined}>
+        {chosenMode && !me?.spectator && (
+          <div style={{ position: 'absolute', left: 0, right: 0, top: isHost ? 'calc(var(--horizon) + 15.8%)' : 'calc(var(--horizon) + 12.2%)', display: 'flex', justifyContent: 'center' }}>
+            <button
+              type="button"
+              className={`pill lobby-volunteer${volunteered ? ' pill--selected' : ''}`}
+              onClick={() => onVolunteer(!volunteered)}
+            >
+              {volunteered ? 'Volunteered as candidate ★' : 'Volunteer to run'}
+            </button>
+          </div>
+        )}
+        <div className="lobby-wait" aria-live="polite" style={isHost ? { top: chosenMode ? 'calc(var(--horizon) + 22%)' : 'calc(var(--horizon) + 15%)', display: canStart ? 'none' : 'block' } : undefined}>
           {seated.length < MIN_PLAYERS ? `need at least ${MIN_PLAYERS} players …` : seated.length < view.settings.maxPlayers ? 'waiting for more …' : 'the room is full'}
         </div>
 

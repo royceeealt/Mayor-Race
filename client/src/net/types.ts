@@ -1,4 +1,17 @@
-import type { Avatar, IntentName, IntentPayload, JoinError, NoticeView, RoomView, Settings, TimerTickView } from '@mayor-race/shared';
+import type {
+  AccusationResultView,
+  Avatar,
+  BallotMatchView,
+  BallotStatusView,
+  IntentName,
+  IntentPayload,
+  JoinError,
+  NoticeView,
+  RoomView,
+  RumourShownView,
+  Settings,
+  TimerTickView,
+} from '@mayor-race/shared';
 
 /** What the UI talks to. Implemented by the real Colyseus session and by the mock session. */
 export interface GameSession {
@@ -9,6 +22,10 @@ export interface GameSession {
   onState(cb: (v: RoomView) => void): void;
   onNotice(cb: (n: NoticeView) => void): void;
   onTick(cb: (t: TimerTickView) => void): void;
+  onBallotMatch(cb: (m: BallotMatchView) => void): void;
+  onBallotStatus(cb: (s: BallotStatusView) => void): void;
+  onAccusation(cb: (a: AccusationResultView) => void): void;
+  onRumour(cb: (r: RumourShownView) => void): void;
   onClose(cb: (reason: 'left' | 'kicked' | 'lost') => void): void;
 }
 

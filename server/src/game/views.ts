@@ -44,6 +44,9 @@ export function buildRoomView(
     ready: p.ready,
     isCandidate: p.role === 'candidate',
     candidateSlot: p.candidateSlot,
+    ...(model.inLobby && model.settings.candidateMode === 'chosen'
+      ? { volunteered: model.volunteers.has(p.id) }
+      : {}),
     spectator: p.spectator,
   }));
 
@@ -88,6 +91,18 @@ export function buildRoomView(
       !!viewer &&
       !!round &&
       round.ballots[viewerId] !== undefined,
+
+    hasSkippedSpeech:
+      !!viewer && model.speechSkips.has(viewerId),
+
+    hasVotedSkipDebate:
+      !!viewer && model.debateSkips.has(viewerId),
+
+    abilityLost:
+      viewer && rolesVisible ? viewer.abilityLost : undefined,
+
+    usedThisRound:
+      viewer && rolesVisible ? viewer.usesThisRound > 0 : undefined,
   };
 
   // Build round information.
@@ -192,6 +207,18 @@ export function buildRoomView(
         )
       : {};
 
+    const connectedCandidates = model.candidateIds
+      ? model.candidateIds.filter((cid) => model.players.get(cid)?.connected)
+      : [];
+    const speechSkipCount = connectedCandidates.filter((cid) =>
+      model.speechSkips.has(cid),
+    ).length;
+
+    const connectedSeated = model.seated.filter((p) => p.connected);
+    const debateSkipCount = connectedSeated.filter((p) =>
+      model.debateSkips.has(p.id),
+    ).length;
+
     roundView = {
       index: round.index,
       totalRounds: model.totalRounds,
@@ -209,11 +236,22 @@ export function buildRoomView(
 
       speechPenaltySeconds,
 
+      speechSkipCount,
+      speechSkipTotal: connectedCandidates.length,
+
+      debateSkipCount,
+      debateSkipTotal: connectedSeated.length,
+
       roundWins,
 
       ballotsCast,
 
       voterTotal: eligibleBallotVoters.length,
+
+      result:
+        model.phase === 'ROUND_RESULT'
+          ? round.result
+          : undefined,
     };
   }
 
@@ -225,29 +263,76 @@ export function buildRoomView(
     players,
     you,
     round: roundView,
-    chat: model.chatMessages.map((message) => ({
-      id: message.id,
-      fromId: message.fromId,
-      text: message.text,
-      kind: message.kind,
-      targetId: message.targetId,
-      sideTag: message.sideTag,
-      at: message.at,
-    })),
+    chat: model.chatMessages.map((message) => {
+      const reactions = model.getReactionCounts(message.id);
+      return {
+        id: message.id,
+        fromId: message.fromId,
+        text: message.text,
+        kind: message.kind,
+        targetId: message.targetId,
+        sideTag: message.sideTag,
+        ...(reactions ? { reactions } : {}),
+        at: message.at,
+      };
+    }),
 
     rumourRebuttalEndsAt: model.rumourRebuttalEndsAt,
+
+    activeRumour:
+      model.activeRumour &&
+      model.rumourRebuttalEndsAt !== null &&
+      now < model.rumourRebuttalEndsAt
+        ? { ...model.activeRumour }
+        : null,
+
+    exposedPlayerIds:
+      model.exposedPlayerIds.size > 0
+        ? [...model.exposedPlayerIds]
+        : undefined,
 
     mayorId:
       phaseIdx >= idx('MAYOR_ANNOUNCED')
         ? model.mayorId
         : undefined,
 
+    roundWins: model.candidateIds
+      ? Object.fromEntries(
+          model.candidateIds.map((id) => [id, model.roundWins[id] ?? 0]),
+        )
+      : undefined,
+
+    totalVotes:
+      phaseIdx >= idx('MAYOR_ANNOUNCED') && model.candidateIds
+        ? Object.fromEntries(
+            model.candidateIds.map((cid) => {
+              let sum = 0;
+              for (const r of model.roundHistory) {
+                if (r.result) {
+                  sum += r.result.votes[cid] ?? 0;
+                } else {
+                  for (const choice of Object.values(r.ballots)) {
+                    if (choice === cid) sum += 1;
+                  }
+                }
+              }
+              if (model.currentRound?.result) {
+                sum += model.currentRound.result.votes[cid] ?? 0;
+              }
+              return [cid, sum];
+            }),
+          )
+        : undefined,
+
     phaseEndsAt: model.phaseEndsAt,
     serverNow: now,
-    paused: false,
+    paused: model.paused,
+    ...(model.paused && model.pausedPlayerId
+      ? { pausedPlayerId: model.pausedPlayerId, pauseEndsAt: model.pauseEndsAt }
+      : {}),
   };
 
-  // Reveal secrets only during SECRET_REVEAL.
+  // Reveal secrets only during SECRET_REVEAL and AWARDS.
   if (
     phaseIdx >= SECRET_REVEAL_FROM &&
     model.phase !== 'NEXT_ELECTION'
@@ -270,6 +355,11 @@ export function buildRoomView(
       scores: Object.fromEntries(
         all.map((p) => [p.id, p.score]),
       ),
+
+      awards:
+        model.awards.length > 0
+          ? model.awards.map((a) => ({ ...a }))
+          : undefined,
     };
   }
 
